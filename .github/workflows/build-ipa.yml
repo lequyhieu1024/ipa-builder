@@ -1,3 +1,4 @@
+
 name: Build unsigned iOS IPA
 
 on:
@@ -23,6 +24,7 @@ jobs:
   build:
     runs-on: macos-26-intel
     timeout-minutes: 45
+
     steps:
       - name: Checkout target project
         uses: actions/checkout@v4
@@ -31,6 +33,31 @@ jobs:
           ref: ${{ inputs.ref }}
           token: ${{ secrets.CROSS_REPO_TOKEN }}
           path: target
+
+      # Chuẩn hóa đường dẫn project
+      - name: Set project directory
+        env:
+          APP_DIR: ${{ inputs.app_dir }}
+        run: |
+          if [[ "$APP_DIR" == "." || -z "$APP_DIR" ]]; then
+            echo "PROJECT_DIR=target" >> "$GITHUB_ENV"
+          else
+            if [[ "$APP_DIR" == /* || "/$APP_DIR/" == *"/../"* ]]; then
+              echo "Invalid app_dir: $APP_DIR"
+              exit 1
+            fi
+            echo "PROJECT_DIR=target/$APP_DIR" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify project directory
+        run: |
+          echo "Project directory: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
+          if [ ! -f "$PROJECT_DIR/package.json" ]; then
+            echo "ERROR: package.json not found!"
+            exit 1
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -44,32 +71,33 @@ jobs:
           xcodebuild -version
 
       - name: Install JS dependencies
-        working-directory: target/${{ inputs.app_dir }}
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npm install
 
       - name: Prebuild native iOS project
-        working-directory: target/${{ inputs.app_dir }}
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npx expo prebuild --platform ios --non-interactive
 
       - name: Install CocoaPods dependencies
-        working-directory: target/${{ inputs.app_dir }}/ios
+        working-directory: ${{ env.PROJECT_DIR }}/ios
         run: pod install
 
       - name: Find workspace and scheme
         id: target_scheme
-        working-directory: target/${{ inputs.app_dir }}
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           WORKSPACE=$(ls -d ios/*.xcworkspace | head -n1)
           PROJECT=$(ls -d ios/*.xcodeproj | head -n1)
           SCHEME=$(basename "$PROJECT" .xcodeproj)
+
           echo "workspace=$WORKSPACE" >> "$GITHUB_OUTPUT"
           echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+
           echo "Workspace: $WORKSPACE / Scheme: $SCHEME"
-          echo "All schemes in workspace (for reference):"
           xcodebuild -list -workspace "$WORKSPACE"
 
       - name: Build (unsigned)
-        working-directory: target/${{ inputs.app_dir }}
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           xcodebuild \
             -workspace "${{ steps.target_scheme.outputs.workspace }}" \
@@ -86,23 +114,39 @@ jobs:
             build
 
       - name: Package unsigned IPA
-        working-directory: target/${{ inputs.app_dir }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          IPA_NAME: ${{ inputs.ipa_name }}
         run: |
           echo "Build products:"
           find build/DerivedData/Build/Products -maxdepth 2
-          APP_PATH=$(find build/DerivedData/Build/Products -maxdepth 2 -name "*.app" -type d | head -n1)
+
+          APP_PATH=$(find build/DerivedData/Build/Products \
+            -maxdepth 2 -name "*.app" -type d | head -n1)
+
           if [ -z "$APP_PATH" ]; then
             echo "No .app bundle found in build products"
             exit 1
           fi
+
           echo "Found app: $APP_PATH"
+
           mkdir -p build/Payload
           cp -r "$APP_PATH" build/Payload/
-          cd build
-          zip -r "${{ inputs.ipa_name }}.ipa" Payload
 
-      - uses: actions/upload-artifact@v4
+          cd build
+          zip -r "$IPA_NAME.ipa" Payload
+
+      - name: Verify IPA
+        run: |
+          IPA_PATH="$PROJECT_DIR/build/${{ inputs.ipa_name }}.ipa"
+          ls -lh "$IPA_PATH"
+          test -f "$IPA_PATH"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.ipa_name }}
-          path: target/${{ inputs.app_dir }}/build/${{ inputs.ipa_name }}.ipa
+          path: ${{ env.PROJECT_DIR }}/build/${{ inputs.ipa_name }}.ipa
+          if-no-files-found: error
           retention-days: 14
